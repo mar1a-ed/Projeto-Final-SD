@@ -1,10 +1,18 @@
 const express = require('express');
 const store = require('./src/store.js');
+const { createReplicationManager, parsePeers } = require('./src/replication.js');
 
 const NODE_ID = process.env.NODE_ID ?? 'node-1';
 const PORT = Number(process.env.PORT ?? 3000);
 
 const cluster = { leaderId: process.env.LEADER_ID ?? 'node-1' };
+const replication = createReplicationManager({
+  nodeId: NODE_ID,
+  peers: parsePeers(process.env.PEERS),
+  isLeader: () => cluster.leaderId === NODE_ID,
+  store,
+});
+store.hooks.onCommit = replication.onCommit;
 
 const app = express();
 app.use(express.json());
@@ -44,12 +52,48 @@ app.post('/cart/add', onlyLeader, async (req, res) => {
   send(res, session);
 });
 
+app.post('/internal/replicate', async (req, res) => {
+  const { session } = req.body ?? {};
+  if (
+    !session ||
+    typeof session !== 'object' ||
+    typeof session.session_id !== 'string' ||
+    !session.session_id ||
+    !Number.isFinite(session.version)
+  ) {
+    return res.status(400).json({ error: 'invalid_replica', node_id: NODE_ID });
+  }
+
+  const applied = await replication.receiveReplica(session);
+  res.json({ ok: true, applied, node_id: NODE_ID });
+});
+
+app.get('/internal/state', (req, res) => {
+  res.json({
+    node_id: NODE_ID,
+    leader_id: cluster.leaderId,
+    sessions: store.all(),
+  });
+});
+
 app.use((err, req, res, next) => {
   const payload = err instanceof store.HttpError ? err.payload : { error: err.type ?? 'internal_error' };
   res.status(err.status ?? 500).json({ ...payload, node_id: NODE_ID });
 });
 
-if (require.main === module) {
-  app.listen(PORT, () => console.log(`${NODE_ID} ouvindo na porta ${PORT}`));
+async function start() {
+  const recovered = await replication.recover();
+  replication.startCheckpoints();
+  console.log(
+    `${NODE_ID} recuperou ${recovered.fromCheckpoint} sessão(ões) do checkpoint e ${recovered.fromWal} do WAL`
+  );
+  return app.listen(PORT, () => console.log(`${NODE_ID} ouvindo na porta ${PORT}`));
 }
-module.exports = { app, cluster };
+
+if (require.main === module) {
+  start().catch((error) => {
+    console.error(`${NODE_ID} startup failed:`, error);
+    process.exitCode = 1;
+  });
+}
+module.exports = { app, cluster, replication };

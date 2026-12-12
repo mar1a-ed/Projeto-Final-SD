@@ -87,7 +87,7 @@ function mutate(id, { requestId, expectedVersion, leaderId }, change){
         const next = structuredClone(current);
         change(next.data);
         next.version += 1;
-        next.leaderId = leaderId;
+        next.leader_id = leaderId;
         next.last_request_id = requestId;
         next.processed_requests = [...next.processed_requests, requestId].slice(-MAX_REQUESTS);
         next.expires_at = newExpiry();
@@ -100,14 +100,22 @@ function mutate(id, { requestId, expectedVersion, leaderId }, change){
 }
 
 function applyReplica(session){
+    if(isExpired(session)){
+        sessions.delete(session.session_id);
+        return false;
+    }
+
     const current = sessions.get(session.session_id);
 
     if(current && session.version <= current.version){
         return false;
     }
 
+    sessions.set(session.session_id, structuredClone(session));
     return true;
 }
+
+
 
 const all = () => [...sessions.values()];
 

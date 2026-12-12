@@ -1,7 +1,7 @@
 process.env.SESSION_TTL_MS = '500';
 const test = require('node:test');
 const assert = require('node:assert');
-const store = require('./src/store.js');
+const store = require('./store.js');
 
 const add = (id, requestId, expectedVersion) =>
   store.mutate(id, { requestId, expectedVersion, leaderId: 'node-1' }, (d) => d.items.push(requestId));
