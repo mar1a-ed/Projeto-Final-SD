@@ -1,0 +1,16 @@
+{
+  "name": "projeto-final-sd",
+  "version": "1.0.0",
+  "description": "",
+  "license": "ISC",
+  "author": "André Castriota, Camily Kálita, Maria Eduarda Corrêa e Rian Carlos",
+  "type": "commonjs",
+  "main": "index.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}
