@@ -1,0 +1,62 @@
+services:
+  node-1:
+    build: .
+    container_name: node-1
+    environment:
+      NODE_ID: node-1
+      PORT: 3000
+      LEADER_ID: node-1
+      DATA_DIR: /data
+      PEERS: node-1=http://node-1:3000,node-2=http://node-2:3000,node-3=http://node-3:3000
+    ports:
+      - "3001:3000"
+    volumes:
+      - node1_data:/data
+
+  node-2:
+    build: .
+    container_name: node-2
+    environment:
+      NODE_ID: node-2
+      PORT: 3000
+      LEADER_ID: node-1
+      DATA_DIR: /data
+      PEERS: node-1=http://node-1:3000,node-2=http://node-2:3000,node-3=http://node-3:3000
+    ports:
+      - "3002:3000"
+    volumes:
+      - node2_data:/data
+
+  node-3:
+    build: .
+    container_name: node-3
+    environment:
+      NODE_ID: node-3
+      PORT: 3000
+      LEADER_ID: node-1
+      DATA_DIR: /data
+      PEERS: node-1=http://node-1:3000,node-2=http://node-2:3000,node-3=http://node-3:3000
+    ports:
+      - "3003:3000"
+    volumes:
+      - node3_data:/data
+
+  proxy:
+    build: .
+    container_name: cluster-proxy
+    command: ["node", "src/proxy.js"]
+    environment:
+      PROXY_PORT: 8080
+      INITIAL_LEADER: node-1
+      NODES: node-1=http://node-1:3000,node-2=http://node-2:3000,node-3=http://node-3:3000
+    ports:
+      - "8080:8080"
+    depends_on:
+      - node-1
+      - node-2
+      - node-3
+
+volumes:
+  node1_data:
+  node2_data:
+  node3_data:
