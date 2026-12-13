@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Demo Cluster Stateful - SD UFU</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; max-width: 960px; margin: 24px auto; padding: 0 16px; }
+    h1 { color: #38bdf8; margin-bottom: 4px; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0; }
+    .card { background: #1e293b; border: 2px solid #334155; border-radius: 10px; padding: 14px; }
+    .leader { border-color: #22c55e; box-shadow: 0 0 12px rgba(34,197,94,0.25); }
+    .offline { border-color: #ef4444; opacity: 0.65; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: bold; }
+    .b-leader { background: #166534; color: #86efac; }
+    .b-replica { background: #1e40af; color: #93c5fd; }
+    .b-off { background: #7f1d1d; color: #fca5a5; }
+    .panel { background: #1e293b; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    button { background: #0284c7; color: white; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; margin-right: 6px; }
+    button:hover { background: #0369a1; }
+    input { padding: 8px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: white; }
+    pre { background: #020617; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 13px; max-height: 240px; }
+  </style>
+</head>
+<body>
+  <h1>Cluster Stateful — Primary-Backup & Failover</h1>
+  <p>Monitoramento em tempo real dos nós e redirecionamento transparente via Proxy Inteligente.</p>
+
+  <div class="grid" id="nodes"></div>
+
+  <div class="panel">
+    <strong>Sessão Ativa:</strong> <span id="sessId">Nenhuma</span> |
+    <strong>Versão:</strong> <span id="sessVer">-</span> |
+    <strong>Último Nó que Respondeu:</strong> <span id="lastNode" style="color:#4ade80;font-weight:bold">-</span>
+    <div style="margin-top:12px;">
+      <button onclick="createSession()">1. Criar Sessão (POST /session)</button>
+      <input id="prod" value="notebook-gamer" placeholder="Produto" />
+      <input id="qty" type="number" value="1" min="1" style="width:60px" />
+      <button onclick="addItem()">2. Adicionar Item (POST /cart/add)</button>
+      <button onclick="getCart()" style="background:#16a34a">3. Consultar Carrinho (GET /cart)</button>
+    </div>
+    <h3>Itens no Carrinho (em RAM replicada):</h3>
+    <pre id="cartView">[]</pre>
+  </div>
+
+  <div class="panel">
+    <strong>Log de Requisições & Failover:</strong>
+    <pre id="logs"></pre>
+  </div>
+
+  <script>
+    let sessionId = null;
+    let version = null;
+
+    function log(msg) {
+      const el = document.getElementById('logs');
+      el.textContent = `[${new Date().toLocaleTimeString()}]${msg}\n` + el.textContent;
+    }
+
+    async function refreshCluster() {
+      try {
+        const res = await fetch('/proxy/cluster-status');
+        const data = await res.json();
+        document.getElementById('nodes').innerHTML = data.nodes.map(n => {
+          const isLeader = n.online && n.id === data.proxy_leader;
+          const cls = !n.online ? 'offline' : (isLeader ? 'leader' : '');
+          const badge = !n.online
+            ? '<span class="badge b-off">OFFLINE</span>'
+            : (isLeader ? '<span class="badge b-leader">LÍDER (PRIMÁRIO)</span>' : '<span class="badge b-replica">RÉPLICA (STANDBY)</span>');
+          return `<div class="card ${cls}">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong>${n.id.toUpperCase()}</strong>${badge}
+            </div>
+            <div style="font-size:13px;margin-top:8px;color:#94a3b8">
+              Mandato (Term): ${n.term ?? '-'}<br>Líder visto: ${n.leader_id ?? '-'}
+            </div>
+          </div>`;
+        }).join('');
+      } catch (e) {}
+    }
+
+    function updateSessionUI(data) {
+      sessionId = data.session_id;
+      version = data.version;
+      document.getElementById('sessId').textContent = sessionId;
+      document.getElementById('sessVer').textContent = version;
+      document.getElementById('lastNode').textContent = `${data.node_id} (tentativas:${data._proxy?.attempts ?? 1})`;
+      document.getElementById('cartView').textContent = JSON.stringify(data.data?.items ?? [], null, 2);
+    }
+
+    async function createSession() {
+      const res = await fetch('/session', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) return log(`Erro: ${JSON.stringify(data)}`); updateSessionUI(data); log(`Sessão ${data.session_id} criada pelo ${data.node_id}`); }  async function addItem() { if (!sessionId) return alert('Crie uma sessão primeiro!'); const product_id = document.getElementById('prod').value; const quantity = Number(document.getElementById('qty').value); const res = await fetch('/cart/add', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Session-ID': sessionId }, body: JSON.stringify({ product_id, quantity, version }) }); const data = await res.json(); if (!res.ok) return log(`Erro: ${JSON.stringify(data)}`);
+      updateSessionUI(data);
+      log(`+ ${quantity}x${product_id} adicionado via ${data.node_id} (v${data.version}, tentativas: ${data._proxy?.attempts})`); }  async function getCart() { if (!sessionId) return alert('Crie uma sessão primeiro!'); const res = await fetch('/cart', { headers: { 'Session-ID': sessionId } }); const data = await res.json(); if (!res.ok) return log(`Erro: ${JSON.stringify(data)}`);
+      updateSessionUI(data);
+      log(`Carrinho consultado no ${data.node_id} —${data.data.items.length} item(ns) intacto(s)!`);
+    }
+
+    setInterval(refreshCluster, 1000);
+    refreshCluster();
+  </script>
+</body>
+</html>
