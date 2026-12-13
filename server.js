@@ -1,24 +1,112 @@
 const express = require('express');
 const store = require('./src/store.js');
 const { createReplicationManager, parsePeers } = require('./src/replication.js');
+const { createHeartbeatManager } = require('./src/heartbeat.js');
+const { createElectionManager } = require('./src/election.js');
 
 const NODE_ID = process.env.NODE_ID ?? 'node-1';
 const PORT = Number(process.env.PORT ?? 3000);
 
-const cluster = { leaderId: process.env.LEADER_ID ?? 'node-1' };
+
+const INITIAL_LEADER = process.env.LEADER_ID ?? 'node-1';
+
+const peers = parsePeers(process.env.PEERS).filter(
+  (peer) => peer.id !== NODE_ID
+);
+
+const cluster = {
+  leaderId: INITIAL_LEADER,
+  term: 0,
+  ready: false
+};
+
+
 const replication = createReplicationManager({
   nodeId: NODE_ID,
-  peers: parsePeers(process.env.PEERS),
-  isLeader: () => cluster.leaderId === NODE_ID,
+  peers,
+  dataDir: process.env.DATA_DIR,
+  isLeader: () => cluster.ready && cluster.leaderId === NODE_ID,
   store,
 });
+
 store.hooks.onCommit = replication.onCommit;
+
+const election = createElectionManager({ nodeId: NODE_ID, peers });
+
+async function syncFromPeer(peer) {
+  const response = await fetch(new URL('/internal/state', peer.url), {
+    signal: AbortSignal.timeout(3000),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const data = await response.json();
+  if (data.node_id !== peer.id || !Array.isArray(data.sessions)) {
+    throw new Error('Estado remoto inválido');
+  }
+  let applied = 0;
+  for (const session of data.sessions) {
+    if (Date.parse(session.expires_at) <= Date.now()) continue;
+    if (await replication.receiveReplica(session)) applied++;
+  }
+  console.log(`[Recovery] ${NODE_ID}: ${applied} sessão(ões) atualizada(s) de ${peer.id}`);
+}
+
+async function onLeaderFailure(failedLeaderId, failedTerm) {
+  const result = await election.electLeader(failedTerm);
+  const unchanged = () => cluster.leaderId === failedLeaderId && cluster.term === failedTerm;
+  if (!unchanged()) return;
+
+  if (result.existingLeader) {
+    await syncFromPeer(result.leader.peer);
+    if (!unchanged()) return;
+    election.acceptAnnouncement(cluster, result.leader.peer.id, result.leader.data.term);
+    console.log(`[Failover] ${NODE_ID}: líder reconhecido: ${cluster.leaderId}`);
+    return;
+  }
+
+  if (result.winner !== NODE_ID) {
+    console.log(`[Election] ${NODE_ID}: aguardando anúncio de ${result.winner}`);
+    return;
+  }
+
+  for (const { peer } of result.nodes) {
+    try {
+      await syncFromPeer(peer);
+    } catch (error) {
+      console.warn(`[Recovery] ${NODE_ID}: falha ao sincronizar ${peer.id}: ${error.message}`);
+    }
+  }
+  if (!unchanged()) return;
+  cluster.term = Math.max(failedTerm, result.maxTerm) + 1;
+  cluster.leaderId = NODE_ID;
+  console.log(`[Failover] ${NODE_ID}: assumi a liderança do cluster! (mandato ${cluster.term})`);
+  await election.announceLeader(cluster.term);
+}
+
+const heartbeat = createHeartbeatManager({ nodeId: NODE_ID, peers, cluster, onLeaderFailure });
+
+async function initializeLeadership() {
+  const discovered = await election.discover();
+  const leader = discovered.leader;
+  if (leader && leader.data.term >= discovered.maxTerm && leader.data.term >= cluster.term) {
+    await syncFromPeer(leader.peer);
+    election.acceptAnnouncement(cluster, leader.peer.id, leader.data.term);
+  } else if (cluster.term === 0 && discovered.maxTerm === 0 && NODE_ID === INITIAL_LEADER) {
+    cluster.leaderId = NODE_ID;
+  } else if (cluster.term === 0 || discovered.maxTerm > cluster.term) {
+    cluster.term = Math.max(cluster.term, discovered.maxTerm);
+    cluster.leaderId = null;
+  }
+  cluster.ready = true;
+  console.log(`[Cluster] ${NODE_ID}: líder atual: ${cluster.leaderId ?? 'desconhecido'} (mandato ${cluster.term})`);
+}
+
+
 
 const app = express();
 app.use(express.json());
 
 function onlyLeader(req, res, next) {
-  if (cluster.leaderId === NODE_ID) return next();
+   if (cluster.ready && cluster.leaderId === NODE_ID) return next();
   res.status(503).json({ error: 'not_leader', leader_id: cluster.leaderId, node_id: NODE_ID });
 }
 
@@ -68,27 +156,123 @@ app.post('/internal/replicate', async (req, res) => {
   res.json({ ok: true, applied, node_id: NODE_ID });
 });
 
+
+app.get('/internal/heartbeat', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+
+  res.json({
+    ok: true,
+    node_id: NODE_ID,
+    leader_id: cluster.leaderId,
+    is_leader: cluster.ready && cluster.leaderId === NODE_ID,
+    term: cluster.term,
+    ready: cluster.ready,
+  });
+});
+
+
+app.post('/internal/election', (req, res) => {
+  const { leader_id, term } = req.body ?? {};
+
+  if (
+    !election.knownIds.has(leader_id) ||
+    !election.validTerm(term)
+  ) {
+    return res.status(400).json({
+      error: 'invalid_election',
+      node_id: NODE_ID
+    });
+  }
+
+  const oldLeader = cluster.leaderId;
+  const oldTerm = cluster.term;
+
+  if (!election.acceptAnnouncement(cluster, leader_id, term)) {
+    return res.status(409).json({
+      error: 'stale_election',
+      leader_id: cluster.leaderId,
+      term: cluster.term
+    });
+  }
+
+  if (
+    oldLeader !== cluster.leaderId ||
+    oldTerm !== cluster.term
+  ) {
+    console.log(
+      `[Election] ${NODE_ID}: novo líder é ${leader_id} (mandato ${term})`
+    );
+  }
+
+  res.json({
+    ok: true,
+    node_id: NODE_ID,
+    leader_id: cluster.leaderId,
+    term: cluster.term
+  });
+});
+
+
+
 app.get('/internal/state', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+
   res.json({
     node_id: NODE_ID,
     leader_id: cluster.leaderId,
+    term: cluster.term,
+    ready: cluster.ready,
     sessions: store.all(),
   });
 });
+
 
 app.use((err, req, res, next) => {
   const payload = err instanceof store.HttpError ? err.payload : { error: err.type ?? 'internal_error' };
   res.status(err.status ?? 500).json({ ...payload, node_id: NODE_ID });
 });
 
+
 async function start() {
   const recovered = await replication.recover();
+
   replication.startCheckpoints();
+
   console.log(
     `${NODE_ID} recuperou ${recovered.fromCheckpoint} sessão(ões) do checkpoint e ${recovered.fromWal} do WAL`
   );
-  return app.listen(PORT, () => console.log(`${NODE_ID} ouvindo na porta ${PORT}`));
+
+  const server = app.listen(PORT);
+
+  await new Promise((resolve, reject) => {
+    server.once('listening', resolve);
+    server.once('error', reject);
+  });
+
+  try {
+    await initializeLeadership();
+
+  } catch (error) {
+    cluster.ready = false;
+
+    server.close();
+    replication.stopCheckpoints();
+
+    throw error;
+  }
+
+  console.log(`${NODE_ID} ouvindo na porta ${PORT}`);
+
+  heartbeat.start();
+
+  server.on('close', () => {
+    heartbeat.stop();
+    replication.stopCheckpoints();
+  });
+
+  return server;
 }
+
 
 if (require.main === module) {
   start().catch((error) => {
