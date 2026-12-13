@@ -26,7 +26,7 @@ O projeto adota a **replicação Primário-Backup**, com quatro elementos:
 - **Nós secundários (réplicas):** recebem o estado e monitoram o líder.
 - **WAL (*Write-Ahead Log*):** registra as alterações em disco para recuperação.
 
-``` mermaid
+```mermaid
 flowchart LR
     C[Cliente] --> G[Gateway]
     G --> P[Nó primário]
@@ -58,9 +58,12 @@ O trabalho foi dividido em **quatro partes**:
 ```
 projeto-final-sd/
 ├── src/
-│   ├── store.js         # Sessões: TTL, versão, fila e idempotência
-│   └── store.test.js    # Teste automatizado
-├── server.js            # API REST (rotas e tratamento de erros)
+│   ├── store.js             # Sessões: TTL, versão, fila e idempotência
+│   ├── store.test.js        # Testes do núcleo de sessões
+│   ├── replication.js       # Replicação síncrona, WAL, checkpoints e recovery
+│   └── replication.test.js  # Testes de replicação e persistência
+├── data/                    # Arquivos locais de WAL e checkpoint (ignorado no Git)
+├── server.js                # API REST (rotas públicas, internas e tratamento de erros)
 ├── package.json
 └── package-lock.json
 ```
@@ -90,6 +93,9 @@ Toda a configuração é feita por variáveis de ambiente.
 | `PORT` | `3000` | Porta HTTP |
 | `LEADER_ID` | `node-1` | Identificador do líder atual |
 | `SESSION_TTL_MS` | `1800000` (30 min) | Tempo de vida da sessão, em milissegundos |
+| `PEERS` | `""` (vazio) | Lista de nós pares no formato `id=url,id2=url2` |
+| `CHECKPOINT_MS` | `10000` (10 s) | Intervalo entre *checkpoints* atômicos em disco, em milissegundos |
+| `REPLICATE_TIMEOUT_MS` | `1500` (1,5 s) | Tempo limite de espera por confirmação de cada réplica, em milissegundos |
 
 Exemplo no PowerShell, com sessões que expiram em 10 segundos:
 
@@ -282,8 +288,160 @@ O teste simula o atraso da replicação e verifica que:
 4. a sessão deixa de existir depois do TTL.
  
 ## Parte 2: Replicação de Estado e Persistência (WAL)
- 
-_Em desenvolvimento._
+
+Esta parte adiciona tolerância a falhas e durabilidade ao cluster, garantindo que o estado das sessões sobreviva tanto à queda de um nó isolado quanto à reinicialização completa de todos os servidores. Ela oferece:
+
+- Replicação síncrona de estado do líder para as réplicas via HTTP;
+- Registro incremental em disco via WAL (*Write-Ahead Log*) antes da confirmação em memória;
+- Geração periódica de *snapshots* (*checkpoints*) atômicos com compactação do WAL;
+- Recuperação automática de estado (*crash-recovery*) na inicialização do nó;
+- Rota interna de inspeção e sincronização de estado entre nós.
+
+### Rotas internas
+
+| Método | Rota | Cabeçalhos | Corpo | Sucesso |
+|---|---|---|---|---|
+| `POST` | `/internal/replicate` | nenhum | JSON | `200` |
+| `GET` | `/internal/state` | nenhum | nenhum | `200` |
+
+Corpo de `POST /internal/replicate`:
+
+| Campo | Tipo | Obrigatório | Descrição |
+|---|---|---|---|
+| `session` | objeto | sim | Objeto completo da sessão atualizado pelo líder (deve conter `session_id` e `version`) |
+
+Exemplo de resposta (`POST /internal/replicate`):
+
+```json
+{
+    "ok": true,
+    "applied": true,
+    "node_id": "node-2"
+}
+```
+
+Exemplo de resposta (`GET /internal/state`):
+
+```json
+{
+    "node_id": "node-2",
+    "leader_id": "node-1",
+    "sessions": [
+        {
+            "session_id": "sess-241925377736a5c3",
+            "version": 2,
+            "leader_id": "node-1",
+            "last_request_id": "req-001",
+            "processed_requests": ["req-001"],
+            "expires_at": "2026-12-13T15:30:00.000Z",
+            "data": {
+                "items": [{ "product_id": "teclado-mecanico", "quantity": 2 }]
+            }
+        }
+    ]
+}
+```
+
+#### Erros
+
+| Status | `error` | Quando acontece |
+|---|---|---|
+| `400` | `invalid_replica` | O corpo não traz um objeto `session` válido com `session_id` e `version` numérico |
+| `500` | `internal_error` | Falha inesperada ao gravar no WAL ou atualizar a memória da réplica |
+
+#### Exemplo de uso (PowerShell)
+
+Com uma réplica (`node-2` na porta `3002`) e um líder (`node-1` na porta `3001`) rodando localmente:
+
+```powershell
+# Terminal 1 — Sobe a réplica
+$env:NODE_ID="node-2"; $env:PORT="3002"; $env:LEADER_ID="node-1"; $env:CHECKPOINT_MS="15000"; npm start
+
+# Terminal 2 — Sobe o líder apontando para a réplica
+$env:NODE_ID="node-1"; $env:PORT="3001"; $env:LEADER_ID="node-1"; $env:PEERS="node-2=http://localhost:3002"; $env:CHECKPOINT_MS="15000"; npm start
+
+# Terminal 3 — Cria uma sessão no líder e verifica a cópia na memória da réplica
+$s = Invoke-RestMethod -Method Post http://localhost:3001/session
+Invoke-RestMethod http://localhost:3002/internal/state | ConvertTo-Json -Depth 5
+```
+
+### Como funciona
+
+#### Fluxo de persistência e replicação
+
+```mermaid
+flowchart TD
+    A["store.hooks.onCommit(session)"] --> B["appendWal: grava em data/wal-node.ndjson"]
+    B --> C{"Este nó é o líder?"}
+    C -- não --> D[Conclui commit local]
+    C -- sim --> E["Envia POST /internal/replicate para os peers"]
+    E --> F{"Réplica valida versão e não-expiração"}
+    F -- "version <= atual ou expirada" --> G["Retorna applied: false"]
+    F -- "version > atual" --> H["Salva na RAM e grava no WAL da réplica"]
+    H --> I["Retorna applied: true"]
+    E --> J["Promise.allSettled aguarda respostas sem travar em nó caído"]
+    J --> D
+```
+
+#### Replicação síncrona e tolerância a falhas parciais
+
+Toda criação (`POST /session`) ou alteração (`POST /cart/add`) aciona `store.hooks.onCommit` antes de efetivar o dado na memória RAM do líder:
+
+1. O líder persiste a mutação no seu próprio WAL em disco.
+2. Em seguida, dispara `POST /internal/replicate` em paralelo para todos os nós listados em `PEERS` usando `Promise.allSettled` com *timeout* (`REPLICATE_TIMEOUT_MS`).
+
+O uso de `Promise.allSettled` garante consistência forte com os nós ativos sem comprometer a disponibilidade: se uma réplica estiver fora do ar, a falha dela é isolada e o líder continua operando normalmente com os demais nós sobreviventes.
+
+#### Controle de versão na réplica
+
+Ao receber uma atualização em `POST /internal/replicate`, a réplica executa `store.applyReplica(session)` antes de gravar no disco:
+
+- Se a sessão já estiver vencida (`expires_at <= agora`), ela é descartada;
+- Se já existir uma cópia local com `version >= session.version`, a atualização é ignorada (`applied: false`), evitando que pacotes atrasados na rede sobrescrevam um estado mais recente.
+
+#### Persistência em disco (WAL e Checkpoints)
+
+Cada nó mantém dois arquivos locais na pasta `data/` (ignorada pelo Git):
+
+| Arquivo | Formato | Função |
+|---|---|---|
+| `data/wal-<NODE_ID>.ndjson` | NDJSON (1 JSON por linha) | Registra sequencialmente cada mutação ocorrida após o último *checkpoint* |
+| `data/checkpoint-<NODE_ID>.json` | JSON | Guarda o *snapshot* consolidado de todas as sessões ativas em memória |
+
+Para evitar condições de corrida entre escritas simultâneas de sessões diferentes, todas as operações de arquivo passam por uma **fila serial de disco** (`diskQueue`). Periodicamente (a cada `CHECKPOINT_MS`), o nó gera um novo *snapshot* usando **escrita atômica** (grava em `.tmp` e substitui o oficial via `fs.rename`) e limpa o arquivo WAL já consolidado.
+
+#### Recuperação pós-falha (*Crash-Recovery*)
+
+Antes de abrir a porta HTTP (`app.listen`), a função `start()` do servidor executa `replication.recover()`:
+
+1. Lê `data/checkpoint-<NODE_ID>.json` (se existir) e restaura as sessões ainda válidas na RAM;
+2. Lê `data/wal-<NODE_ID>.ndjson` linha por linha e reaplica as mutações posteriores ao último *checkpoint* usando `store.applyReplica`;
+3. Inicia o agendador periódico de *checkpoints* (`startCheckpoints`).
+
+Dessa forma, mesmo que todos os nós do cluster sejam encerrados simultaneamente, nenhuma operação confirmada ao cliente é perdida.
+
+### Pontos de integração
+
+O módulo `src/replication.js` expõe `{ createReplicationManager, parsePeers }` e já está conectado ao `server.js`:
+
+| Função / Propriedade | Uso |
+|---|---|
+| `replication.onCommit(session)` | Acoplada a `store.hooks.onCommit`; grava no WAL e replica para os *peers* quando o nó é o líder |
+| `replication.receiveReplica(session)` | Chamada por `POST /internal/replicate`; aplica o estado na RAM da réplica e registra no WAL local |
+| `replication.recover()` | Chamada no *boot* do servidor para restaurar *checkpoint* + WAL |
+| `replication.saveCheckpoint()` | Pode ser chamada pela **Parte 3** logo após a promoção de um novo líder para consolidar o estado |
+
+### Testes
+
+```bash
+npm test
+```
+
+A suíte `src/replication.test.js` verifica que:
+
+1. Uma sessão salva em *checkpoint* somada a uma mutação registrada apenas no WAL é restaurada integralmente após a limpeza da memória RAM;
+2. A replicação HTTP entre líder e réplica sincroniza o estado em tempo real e recusa pacotes com versão menor ou igual à atual (`applied: false`);
+3. A função `parsePeers` converte corretamente a variável de ambiente `PEERS` em pares `{ id, url }`.
  
 ## Parte 3: Detecção de Falhas e Eleição de Líder
  
@@ -295,9 +453,9 @@ _Em desenvolvimento._
  
 ## Estado atual do projeto
  
-- As sessões existem só na RAM de um nó; reiniciar o servidor apaga tudo.
-- Replicação, WAL, *heartbeat*, eleição e gateway ainda não estão implementados.
-- As rotas internas (`/internal/*`) ainda não existem.
+- As sessões são replicadas entre os nós configurados e persistidas localmente via WAL e *checkpoints* atômicos.
+- As rotas internas de replicação (`/internal/replicate` e `/internal/state`) já estão disponíveis.
+- *Heartbeat*, eleição automática de líder e gateway inteligente ainda não estão implementados.
 - Não há rota para remover itens ou encerrar uma sessão.
 - A idempotência cobre os últimos 50 `Request-ID` de cada sessão e não vale para `POST /session`.
 - Não há autenticação além do `Session-ID`.
@@ -331,6 +489,7 @@ _Em desenvolvimento._
 
 ## Como Executar com Docker
 
+```bash
 # Suba o cluster completo (3 nós + proxy reverso e painel web)
 docker compose up --build -d
 
@@ -344,3 +503,4 @@ docker compose down -v
 
 # Reiniciar os containers
 docker compose restart
+```
