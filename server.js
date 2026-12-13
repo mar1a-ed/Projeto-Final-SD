@@ -81,8 +81,19 @@ async function onLeaderFailure(failedLeaderId, failedTerm) {
   console.log(`[Failover] ${NODE_ID}: assumi a liderança do cluster! (mandato ${cluster.term})`);
   await election.announceLeader(cluster.term);
 }
+async function reconcileLeadership() {
+  const term = cluster.term;
+  const discovered = await election.discover();
+  const other = discovered.leader;
+  if (cluster.leaderId !== NODE_ID || cluster.term !== term || !other) return;
 
-const heartbeat = createHeartbeatManager({ nodeId: NODE_ID, peers, cluster, onLeaderFailure });
+  if (!election.acceptAnnouncement(cluster, other.peer.id, other.data.term)) return;
+
+  console.warn(`[Election] ${NODE_ID}: liderança concorrente detectada; reconheci ${cluster.leaderId} (mandato ${cluster.term})`);
+  await syncFromPeer(other.peer);
+}
+
+const heartbeat = createHeartbeatManager({ nodeId: NODE_ID, peers, cluster, onLeaderFailure, onLeaderCheck: reconcileLeadership, });
 
 async function initializeLeadership() {
   const discovered = await election.discover();
