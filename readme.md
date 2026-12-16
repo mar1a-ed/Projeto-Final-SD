@@ -10,12 +10,14 @@ Em um servidor *stateless*, o estado fica apenas em um banco de dados externo. N
 - [Divisão do Trabalho](#divisão-do-trabalho)
 - [Tecnologias e estrutura](#tecnologias-e-estrutura)
 - [Como executar](#como-executar)
-- [Configuração](#configuracao)
-- [Parte 1: Núcleo do Servidor e Sessões](#parte1)
-- [Parte 2: Replicação de Estado e Persistência (WAL)](#parte2)
-- [Parte 3: Detecção de Falhas e Eleição de Líder](#parte3)
-- [Parte 4: Gateway e Demonstração](#parte4)
-- [Estado atual do projeto](#estado-atual)
+- [Configuração](#configuração)
+- [Parte 1: Núcleo do Servidor e Sessões](#parte-1-núcleo-do-servidor-e-sessões)
+- [Parte 2: Replicação de Estado e Persistência (WAL)](#parte-2-replicação-de-estado-e-persistência-wal)
+- [Parte 3: Detecção de Falhas e Eleição de Líder](#parte-3-detecção-de-falhas-e-eleição-de-líder)
+- [Parte 4: Gateway e Demonstração](#parte-4-gateway-e-demonstração)
+- [Estado atual do projeto](#estado-atual-do-projeto)
+- [Como executar com Docker](#como-executar-com-docker)
+
 
 ## Arquitetura
 
