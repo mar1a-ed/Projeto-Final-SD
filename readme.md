@@ -445,8 +445,104 @@ A suíte `src/replication.test.js` verifica que:
  
 ## Parte 3: Detecção de Falhas e Eleição de Líder
  
-_Em desenvolvimento._
- 
+Essa parte implementa os mecanismos responsáveis por detectar a indisponibilidade do líder e promover automaticamente uma das réplicas disponíveis, permitindo a continuidade do serviço. Ela oferece: 
+- Monitoramento periódico dos nós por meio de *Heartbeat*;
+- Detecção de falhas após três verificações consecutivas sem sucesso;
+- Eleição automática de líder pelo maior ID disponível, utilizando uma versão simplificada do algoritmo *Bully*;
+- Comunicação da nova liderança entre os nós;
+- Controle de mandatos de liderança (`term`);
+- Reintegração automática de servidores após falhas;
+- Sincronização das sessões durante a recuperação;
+- Detecção e reconciliação de lideranças concorrentes (*Split-Brain*).
+
+A implementação está organizada nos módulos `src/heartbeat.js` e `src/election.js`, integrados às demais funcionalidades pelo arquivo `server.js`.
+Exemplo de resposta (`GET /internal/heartbeat`):
+
+```json
+{
+    "ok": true,
+    "node_id": "node-2",
+    "leader_id": "node-3",
+    "is_leader": false,
+    "term": 1,
+    "ready": true
+}
+```
+ Campo | Função |
+|---|---|
+| `ok` | Indica que a requisição foi respondida com sucesso |
+| `node_id` | Identificador do nó consultado |
+| `leader_id` | Identificador do líder reconhecido pelo nó |
+| `is_leader` | Indica se o próprio nó está exercendo a liderança |
+| `term` | Mandato atual da liderança |
+| `ready` | Indica se o nó concluiu sua inicialização |
+
+Corpo de `POST /internal/election`:
+
+| Campo | Tipo | Obrigatório | Descrição |
+|---|---|---|---|
+| `leader_id` | texto | sim | Identificador do novo líder |
+| `term` | inteiro não negativo | sim | Mandato da liderança anunciada |
+
+Exemplo de anúncio:
+
+```json
+{
+    "leader_id": "node-3",
+    "term": 1
+}
+```
+
+Exemplo de resposta:
+
+```json
+{
+    "ok": true,
+    "node_id": "node-2",
+    "leader_id": "node-3",
+    "term": 1
+}
+```
+### Como funciona
+
+#### Monitoramento e detecção de falhas (Heartbeat)
+O módulo `src/heartbeat.js` disponibiliza a função `createHeartbeatManager`, responsável pelo monitoramento periódico do cluster.
+
+Cada réplica consulta o líder atual por meio de requisições HTTP `GET /internal/heartbeat`.
+
+Os parâmetros utilizados por padrão são:
+
+| Parâmetro | Valor padrão | Função |
+|---|---|---|
+| `intervalMs` | 1000 ms | Intervalo entre as verificações |
+| `timeoutMs` | 800 ms | Tempo máximo de espera por uma resposta |
+| `maxFailures` | 3 | Quantidade de falhas consecutivas para iniciar uma eleição |
+
+A cada verificação os seguintes passos são realizados:
+
+1. A réplica consulta o líder reconhecido localmente.
+2. Se receber uma resposta válida, o contador de falhas é zerado.
+3. Se ocorrer um erro, timeout ou resposta de liderança inválida, o contador é incrementado.
+4. Após três falhas consecutivas, o líder é considerado indisponível e a função `onLeaderFailure` é executada.
+
+A variável `checking` impede que verificações simultâneas sejam realizadas pelo mesmo nó. O contador também é reiniciado quando ocorre uma mudança no identificador ou no mandato do líder.
+```mermaid
+flowchart TD
+    A[Verificação periódica] --> B[Consulta o líder por Heartbeat]
+    B --> C{Resposta válida?}
+    C -- sim --> D[Zera contador de falhas]
+    C -- não --> E[Incrementa contador]
+    E --> F{Atingiu 3 falhas?}
+    F -- não --> G[Aguarda próxima verificação]
+    F -- sim --> H[Considera o líder indisponível]
+    H --> I[Executa onLeaderFailure]
+    D --> G
+    G --> A
+    I --> G
+```
+
+
+
 ## Parte 4: Gateway e Demonstração
  
 _Em desenvolvimento._
