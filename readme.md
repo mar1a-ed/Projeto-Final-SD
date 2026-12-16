@@ -55,18 +55,30 @@ O trabalho foi dividido em **quatro partes**:
 - **node:test** (testes nativos do Node)
 - Módulos **CommonJS** (`require` / `module.exports`)
 
-```
+
+```text
 projeto-final-sd/
 ├── src/
 │   ├── store.js             # Sessões: TTL, versão, fila e idempotência
 │   ├── store.test.js        # Testes do núcleo de sessões
-│   ├── replication.js       # Replicação síncrona, WAL, checkpoints e recovery
-│   └── replication.test.js  # Testes de replicação e persistência
-├── data/                    # Arquivos locais de WAL e checkpoint (ignorado no Git)
-├── server.js                # API REST (rotas públicas, internas e tratamento de erros)
+│   ├── replication.js       # Replicação, WAL, checkpoints e recovery
+│   ├── replication.test.js  # Testes de replicação e persistência
+│   ├── heartbeat.js         # Monitoramento e detecção de falhas
+│   ├── election.js          # Eleição e comunicação da liderança
+│   ├── election.test.js     # Testes de eleição e recuperação
+│   ├── proxy.js             # Gateway inteligente e redirecionamento
+│   └── proxy.test.js        # Testes do gateway
+├── data/                    # Arquivos locais de persistência
+├── server.js                # API REST e integração dos módulos
+├── index.html               # Interface web de demonstração
+├── Dockerfile               # Configuração da imagem Docker
+├── docker-compose.yml       # Orquestração do cluster
+├── .gitignore
 ├── package.json
-└── package-lock.json
+├── package-lock.json
+└── readme.md
 ```
+
 
 A lógica das sessões (`store.js`) não depende de HTTP. Assim, ela pode ser testada sozinha e reaproveitada pela replicação.
 
@@ -540,6 +552,143 @@ flowchart TD
     G --> A
     I --> G
 ```
+O diagrama acima exibe visualmente o fluxo de checagem da disponibilidade ou não de um líder.
+#### Eleição de líder e Failover
+O módulo `src/election.js` implementa uma versão simplificada do algoritmo *Bully*, utilizando o valor numérico dos identificadores dos nós como critério de prioridade.
+| Nó | Prioridade |
+|---|---|
+| `node-1` | 1 |
+| `node-2` | 2 |
+| `node-3` | 3 |
+O processo de eleição ocorre da seguinte forma:
+
+1. A função `discover()` consulta os demais nós do cluster em paralelo para identificar quais estão disponíveis.
+2. Caso já exista um líder ativo com mandato válido, sua liderança pode ser reconhecida sem iniciar uma nova eleição.
+3. Caso contrário, `electLeader()` seleciona o nó disponível com o maior identificador numérico, incluindo o próprio nó entre os candidatos.
+4. Apenas o vencedor pode promover a si mesmo a líder. Os demais aguardam o anúncio ou voltam a consultar o cluster.
+5. Antes de assumir a liderança, o vencedor tenta sincronizar suas sessões com os demais nós disponíveis.
+6. O novo líder atualiza `cluster.leaderId`, incrementa o mandato considerando o maior valor conhecido e anuncia sua liderança aos demais servidores.
+
+O anúncio é realizado pela função `announceLeader()`, utilizando requisições HTTP `POST /internal/election`.
+
+```mermaid
+flowchart TD
+    A[Falha do líder detectada] --> B[Consulta os demais nós]
+    B --> C{Existe outro líder válido?}
+    C -- sim --> D[Sincroniza sessões e reconhece liderança]
+    C -- não --> E[Seleciona o maior ID disponível]
+    E --> F{Este nó é o vencedor?}
+    F -- não --> G[Aguarda anúncio ou nova consulta]
+    F -- sim --> H[Tenta sincronizar as sessões]
+    H --> I[Atualiza mandato e líder local]
+    I --> J[Assume a liderança]
+    J --> K[Anuncia liderança aos demais nós]
+```
+#### Controle de mandatos de liderança
+Cada servidor mantém um objeto `cluster` no arquivo `server.js`:
+
+```js
+const cluster = {
+    leaderId: INITIAL_LEADER,
+    term: 0,
+    ready: false
+};
+```
+
+| Atributo | Função |
+|---|---|
+| `leaderId` | Identificador do líder reconhecido localmente |
+| `term` | Contador lógico que representa o mandato da liderança |
+| `ready` | Indica se o servidor concluiu sua inicialização |
+
+O mandato é atualizado a cada nova eleição:
+
+```js
+cluster.term = Math.max(failedTerm, result.maxTerm) + 1;
+cluster.leaderId = NODE_ID;
+```
+A função `onlyLeader()` permite que um servidor processe as requisições dos clientes somente quando estiver inicializado e reconhecer a si mesmo como líder.
+
+### Exemplo de uso (PowerShell)
+Para executar os três servidores manualmente, abra três terminais na pasta do projeto.
+
+```powershell
+# Terminal 1 — node-1 (líder inicial)
+$env:NODE_ID="node-1"
+$env:PORT="3001"
+$env:LEADER_ID="node-1"
+$env:PEERS="node-2=http://localhost:3002,node-3=http://localhost:3003"
+npm start
+```
+
+```powershell
+# Terminal 2 — node-2
+$env:NODE_ID="node-2"
+$env:PORT="3002"
+$env:LEADER_ID="node-1"
+$env:PEERS="node-1=http://localhost:3001,node-3=http://localhost:3003"
+npm start
+```
+
+```powershell
+# Terminal 3 — node-3
+$env:NODE_ID="node-3"
+$env:PORT="3003"
+$env:LEADER_ID="node-1"
+$env:PEERS="node-1=http://localhost:3001,node-2=http://localhost:3002"
+npm start
+```
+
+Inicie primeiro o `node-1` e aguarde a conclusão de sua inicialização antes de iniciar as réplicas.
+Para simular uma falha, encerre o líder com `Ctrl + C` no terminal correspondente.
+
+Exemplo de saída esperada no terminal do `node-3`:
+
+```text
+[Heartbeat] node-3: falha ao consultar node-1 (1/3)
+[Heartbeat] node-3: falha ao consultar node-1 (2/3)
+[Heartbeat] node-3: falha ao consultar node-1 (3/3)
+[Failover] node-3: líder node-1 considerado indisponível!
+[Election] node-3: iniciando eleição
+[Election] node-3: nós disponíveis: node-3, node-2
+[Election] node-3: vencedor da eleição: node-3
+[Failover] node-3: assumi a liderança do cluster! (mandato 1)
+```
+
+Ao reiniciar o `node-1` com `npm start`, ele deverá reconhecer o novo líder e retornar como réplica.
+
+### Testes
+
+```bash
+npm test
+```
+
+A suíte `src/election.test.js` verifica que:
+
+1. Anúncios referentes a mandatos antigos são rejeitados;
+2. Identificadores de nós desconhecidos não alteram a liderança;
+3. Anúncios de menor prioridade dentro do mesmo mandato são rejeitados;
+4. Uma réplica assume a liderança após a falha do líder;
+5. As sessões replicadas permanecem acessíveis após a eleição;
+6. O antigo líder retorna como réplica e sincroniza seu estado;
+7. Novas eleições podem ocorrer após falhas sucessivas.
+
+Esses comportamentos são verificados por dois testes automatizados: um de validação dos anúncios e outro de integração entre três processos independentes.
+
+#### Validação manual
+
+| Etapa | Ação | Resultado esperado |
+|---|---|---|
+| 1 | Inicializar os três nós | `node-1` assume a liderança |
+| 2 | Interromper `node-1` | `node-3` é eleito |
+| 3 | Reiniciar `node-1` | Retorna como réplica |
+| 4 | Interromper `node-3` | `node-2` é eleito |
+| 5 | Reiniciar `node-3` | Retorna como réplica |
+| 6 | Interromper `node-2` | `node-3` é eleito |
+| 7 | Reiniciar `node-2` | Retorna como réplica |
+
+A liderança pode ser acompanhada pelos registros nos terminais e pelas respostas da rota `/internal/heartbeat`.
+
 
 
 
@@ -547,14 +696,25 @@ flowchart TD
  
 _Em desenvolvimento._
  
+
 ## Estado atual do projeto
- 
-- As sessões são replicadas entre os nós configurados e persistidas localmente via WAL e *checkpoints* atômicos.
-- As rotas internas de replicação (`/internal/replicate` e `/internal/state`) já estão disponíveis.
-- *Heartbeat*, eleição automática de líder e gateway inteligente ainda não estão implementados.
+
+- As quatro partes do projeto estão implementadas.
+- As sessões são armazenadas em memória RAM e possuem controle de versão, concorrência, idempotência e expiração por TTL.
+- O estado das sessões é replicado entre os nós e persistido localmente por meio de WAL e checkpoints atômicos.
+- O monitoramento por Heartbeat permite detectar a indisponibilidade do líder.
+- A eleição automática promove uma réplica disponível após a detecção de falhas.
+- Os servidores reiniciados podem reconhecer o líder atual e sincronizar suas sessões.
+- Lideranças concorrentes podem ser reconciliadas quando existe comunicação entre os nós.
+- O gateway inteligente realiza o redirecionamento automático das requisições.
+- A interface web permite demonstrar o funcionamento do carrinho e acompanhar o estado do cluster.
+- O ambiente pode ser executado manualmente ou por meio do Docker Compose.
+- O algoritmo de eleição não garante consenso durante partições de rede.
+- A replicação não exige a confirmação bem-sucedida de uma quantidade mínima de réplicas.
 - Não há rota para remover itens ou encerrar uma sessão.
 - A idempotência cobre os últimos 50 `Request-ID` de cada sessão e não vale para `POST /session`.
 - Não há autenticação além do `Session-ID`.
+
 
 
 
