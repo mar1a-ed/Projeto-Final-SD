@@ -16,7 +16,7 @@ Em um servidor *stateless*, o estado fica apenas em um banco de dados externo. N
 - [Parte 3: Detecção de Falhas e Eleição de Líder](#parte-3-detecção-de-falhas-e-eleição-de-líder)
 - [Parte 4: Gateway e Demonstração](#parte-4-gateway-e-demonstração)
 - [Estado atual do projeto](#estado-atual-do-projeto)
-- [Como executar com Docker](#como-executar-com-docker)
+
 
 
 ## Arquitetura
@@ -693,11 +693,315 @@ A liderança pode ser acompanhada pelos registros nos terminais e pelas resposta
 
 
 
-
 ## Parte 4: Gateway e Demonstração
- 
-_Em desenvolvimento._
- 
+
+Esta parte expõe o cluster ao cliente. Ela adiciona um **gateway inteligente**, que descobre o líder, encaminha as requisições e as repete em outro nó quando a liderança muda, e uma **interface web** que consome as mesmas rotas para demonstrar o comportamento do sistema em tempo real. Também é aqui que a orquestração com **Docker** aparece, porque é o ambiente usado para simular as falhas.
+
+- Descoberta do líder por consulta paralela aos nós, com escolha pelo maior mandato e desempate pelo maior identificador;
+- Encaminhamento transparente das rotas da API (`/session`, `/cart` e `/cart/add`) ao líder;
+- Redirecionamento automático em caso de `503 not_leader`, de *timeout* ou de nó fora do ar, com limite de tentativas;
+- Cabeçalhos de resposta que informam qual nó atendeu e quantas tentativas foram gastas;
+- Geração automática de `Request-ID` quando o cliente não envia, preservando a idempotência nos *retries*;
+- Interface web com o estado do cluster, a sessão ativa, o carrinho e o log de requisições;
+- Cluster completo em Docker Compose: três nós, o gateway e um volume por nó.
+
+A implementação está em `src/proxy.js` (gateway) e `index.html` (interface), servida pelo próprio gateway.
+
+### API do gateway
+
+O gateway escuta na porta `PROXY_PORT` e atende tanto o cliente quanto o painel:
+
+| Método | Rota | Cabeçalhos | Corpo | Sucesso |
+|---|---|---|---|---|
+| `POST` | `/session` | nenhum | nenhum | `201` |
+| `GET` | `/cart` | `Session-ID` | nenhum | `200` |
+| `POST` | `/cart/add` | `Session-ID`, `Request-ID` (opcional) | JSON | `200` |
+| `GET` | `/proxy/cluster-status` | nenhum | nenhum | `200` |
+| `GET` | `/` | nenhum | nenhum | `200` |
+
+As três primeiras rotas são registradas com `app.all` e encaminhadas ao líder atual. As duas últimas são atendidas localmente: `/proxy/cluster-status` agrega o *heartbeat* dos três nós e `/` entrega o `index.html`.
+
+Toda resposta encaminhada traz dois cabeçalhos e repete a informação no corpo:
+
+| Cabeçalho / Campo | Conteúdo |
+|---|---|
+| `X-Served-By` | Identificador do nó que efetivamente atendeu a requisição |
+| `X-Attempts` | Número de tentativas gastas pelo gateway até obter a resposta |
+| `_proxy.served_by` | Mesmo valor de `X-Served-By`, para uso da interface |
+| `_proxy.attempts` | Mesmo valor de `X-Attempts` |
+
+Exemplo de resposta de `POST /session` passando pelo gateway:
+
+```json
+{
+    "session_id": "sess-e864fd5b629e7c22",
+    "version": 1,
+    "leader_id": "node-1",
+    "last_request_id": null,
+    "expires_at": "2026-12-18T15:09:02.597Z",
+    "data": { "items": [] },
+    "node_id": "node-1",
+    "_proxy": { "served_by": "node-1", "attempts": 1 }
+}
+```
+
+Exemplo de resposta de `GET /proxy/cluster-status`:
+
+```json
+{
+    "proxy_leader": "node-1",
+    "nodes": [
+        { "id": "node-1", "url": "http://node-1:3000", "online": true, "node_id": "node-1",
+          "leader_id": "node-1", "is_leader": true,  "term": 0, "ready": true },
+        { "id": "node-2", "url": "http://node-2:3000", "online": true, "node_id": "node-2",
+          "leader_id": "node-1", "is_leader": false, "term": 0, "ready": true },
+        { "id": "node-3", "url": "http://node-3:3000", "online": true, "node_id": "node-3",
+          "leader_id": "node-1", "is_leader": false, "term": 0, "ready": true }
+    ]
+}
+```
+
+#### Erros
+
+| Status | `error` | Quando acontece |
+|---|---|---|
+| `502` | `cluster_unavailable` | Nenhum nó respondeu após o limite de tentativas |
+| `400` | `invalid_request` | Repassado pelo líder: `product_id` ausente, `quantity` não inteiro ou menor que 1 |
+| `404` | `session_not_found` | Repassado pelo líder: sessão inexistente ou expirada |
+| `409` | `version_conflict` | Repassado pelo líder: `version` diferente da atual |
+| `503` | `not_leader` | Só aparece se o cliente falar direto com um nó, sem passar pelo gateway |
+
+O `503 not_leader` é justamente o sinal que o gateway usa para se corrigir: ele não chega ao cliente, porque a requisição é refeita no nó indicado em `leader_id`.
+
+### Configuração do gateway
+
+| Variável | Padrão | Descrição |
+| -------- | ------ | --------- |
+| `PROXY_PORT` | `8080` | Porta HTTP do gateway e do painel |
+| `NODES` | `node-1=http://localhost:3001,node-2=http://localhost:3002,node-3=http://localhost:3003` | Lista de nós no formato `id=url,id2=url2` |
+| `INITIAL_LEADER` | `node-1` | Líder assumido antes da primeira descoberta |
+
+`NODES` e `INITIAL_LEADER` são lidas apenas pelo `src/proxy.js`; os nós comuns ignoram essas variáveis.
+
+### Exemplo de uso (PowerShell)
+
+Com o cluster em execução pelo Docker Compose (`docker compose up --build -d`), tudo é feito pela porta 8080:
+
+```powershell
+# Cria a sessão pelo gateway
+$s = Invoke-RestMethod -Method Post http://localhost:8080/session
+$s | ConvertTo-Json -Depth 5
+
+# Adiciona um item (o gateway gera o Request-ID se você não enviar)
+$h = @{ "Session-ID" = $s.session_id }
+$body = @{ product_id = "notebook-gamer"; quantity = 1 } | ConvertTo-Json
+Invoke-RestMethod -Method Post http://localhost:8080/cart/add -Headers $h -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 5
+
+# Consulta o carrinho
+Invoke-RestMethod http://localhost:8080/cart -Headers $h | ConvertTo-Json -Depth 5
+
+# Estado do cluster (o mesmo que o painel usa)
+Invoke-RestMethod http://localhost:8080/proxy/cluster-status | ConvertTo-Json -Depth 5
+```
+
+Para abrir o painel, basta acessar `http://localhost:8080` no navegador.
+
+### Como funciona
+
+#### Descoberta do líder
+
+A função `discoverLeader()` consulta `GET /internal/heartbeat` de todos os nós **em paralelo**, com *timeout* de 1000 ms por nó. Um nó só é aceito como líder se responder com `is_leader` e `ready` verdadeiros. Entre os candidatos, `pickBestLeader()` escolhe:
+
+1. o **maior mandato** (`term`), porque é o que distingue qual nó participou da eleição mais recente;
+2. em caso de empate, o **maior identificador numérico** (`node-3` antes de `node-2`, que vem antes de `node-1`), coerente com a prioridade usada pela eleição da Parte 3.
+
+Quando nenhum nó se declara líder — o que é esperado durante uma eleição —, o gateway aproveita o campo `leader_id` devolvido por qualquer um deles. Isso permite retomar o roteamento antes da convergência completa do cluster.
+
+#### Redirecionamento e failover
+
+O encaminhamento é feito por `forwardWithFailover()`, com limite de **6 tentativas**:
+
+```mermaid
+flowchart TD
+    A["Requisição em /session, /cart ou /cart/add"] --> B{"Conhece um líder válido?"}
+    B -- não --> C["discoverLeader: heartbeat em paralelo"]
+    B -- sim --> D["Envia ao líder (timeout 2500 ms)"]
+    C --> D
+    D --> E{"Resposta"}
+    E -- "sucesso ou erro do cliente" --> F["Devolve com X-Served-By e X-Attempts"]
+    E -- "503 not_leader" --> G["Adota o leader_id indicado e espera 600 ms"]
+    E -- "timeout ou erro de rede" --> H["Descarta o líder, espera 900 ms"]
+    G --> I{"Tentativas restantes?"}
+    H --> C
+    I -- sim --> D
+    I -- não --> J["502 cluster_unavailable"]
+```
+
+O caso do `503` é o mais importante: o nó responde explicitamente que não é o líder e informa quem é, então o gateway atualiza seu estado e repete a chamada sem precisar redescobrir a topologia inteira.
+
+#### Idempotência nos retries
+
+As repetições feitas pelo próprio gateway são seguras porque o `Request-ID` é gerado **antes** da primeira tentativa: em `POST /cart/add` sem esse cabeçalho, o gateway cria um identificador no formato `req-` seguido de 8 caracteres hexadecimais (derivados de `crypto.randomUUID`) e o reutiliza em todas as tentativas. Como a lista `processed_requests` é replicada junto com a sessão, o novo líder reconhece o reenvio e não soma o item duas vezes.
+
+A garantia vale para uma mesma chamada de `forwardWithFailover`. Se o cliente reenviar a operação sem cabeçalho, um novo identificador é gerado e a operação é aplicada novamente — por isso a recomendação, nas Partes 1 e 2, de o cliente enviar sempre o mesmo `Request-ID` ao repetir.
+
+#### Cabeçalhos como indicador de estabilidade
+
+`X-Attempts` igual a 1 é o caminho normal. Valores maiores mostram que o gateway encontrou um líder desatualizado ou um nó caído no momento da chamada, o que é útil durante a demonstração: após derrubar o líder, a primeira consulta volta com `X-Attempts: 2`.
+
+### Interface web
+
+O painel é um único `index.html`, em HTML, CSS e JavaScript puros, sem *framework* e sem etapa de compilação, servido pelo gateway. Ele atualiza a grade de nós a cada 1 segundo e consome as mesmas rotas que um cliente programático usaria.
+
+| Elemento | O que mostra | Origem |
+|---|---|---|
+| Grade de nós | Três cartões com identificador, papel (`LÍDER (PRIMÁRIO)`, `RÉPLICA (STANDBY)` ou `OFFLINE`), mandato e líder reconhecido por cada nó. O líder recebe borda verde; um nó fora do ar fica com borda vermelha | `GET /proxy/cluster-status` |
+| Painel da sessão | Identificador da sessão, versão atual e último nó que respondeu com o número de tentativas | Respostas da API |
+| Itens no carrinho | O conteúdo de `data.items` em JSON, como está na RAM do líder | `POST /session`, `POST /cart/add`, `GET /cart` |
+| Log de requisições | Sequência de operações com horário local, nó responsável, versão e tentativas | Cliente (JavaScript) |
+| Botões | Disparam, na ordem, criação da sessão, adição de item e consulta do carrinho | API do gateway |
+
+O navegador guarda apenas o `Session-ID` e a `version`; todo o resto é lido do cluster. Recarregar a página não altera o estado no servidor.
+
+### Testes
+
+```bash
+npm test
+```
+
+A suíte `src/proxy.test.js` cobre três comportamentos:
+
+1. `parseNodes` interpreta a string de nós, incluindo espaços em volta das entradas;
+2. `pickBestLeader` escolhe o maior mandato e, no empate, o maior identificador;
+3. o failover propriamente dito: com o `node-1` apontando para uma porta inativa e um servidor de teste respondendo como `node-2` promovido a líder, a requisição `POST /session` deve retornar `200`, o `session_id` do nó de teste e `_proxy.served_by` igual a `node-2`, com `attempts >= 2`.
+
+Rodando a suíte completa dentro do contêiner do `node-1`:
+
+```bash
+docker compose exec -T node-1 npm test
+```
+
+Resultado observado: **9 testes, 9 passando, 0 falhas** (3 do gateway, 2 de eleição, 3 de replicação e 1 do núcleo de sessões), em cerca de 9 segundos.
+
+### Docker
+
+#### Imagem e serviços
+
+O `Dockerfile` produz uma única imagem, usada pelos quatro serviços:
+
+```dockerfile
+FROM node:20-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
+CMD ["node", "server.js"]
+```
+
+Copiar primeiro apenas os arquivos de dependências aproveita o cache de camadas: alterar o código não reinstala as dependências.
+
+| Serviço | Papel | Comando | Porta publicada | Volume |
+|---|---|---|---|---|
+| `node-1` | Líder inicial | `node server.js` | `3001:3000` | `node1_data` em `/data` |
+| `node-2` | Réplica | `node server.js` | `3002:3000` | `node2_data` em `/data` |
+| `node-3` | Réplica | `node server.js` | `3003:3000` | `node3_data` em `/data` |
+| `proxy` | Gateway e painel | `node src/proxy.js` | `8080:8080` | nenhum |
+
+Os três nós executam o mesmo código e diferem apenas pelas variáveis de ambiente. Publicar as portas 3001 a 3003 no hospedeiro permite inspecionar `GET /internal/heartbeat` e `GET /internal/state` de cada nó individualmente durante os testes; o cliente, porém, só precisa da 8080.
+
+Cada nó grava WAL e *checkpoints* em um volume nomeado próprio. É isso que dá sentido ao teste de recuperação: parar e recriar o contêiner preserva o disco, mas não a memória — exatamente o cenário de *crash-recovery*.
+
+#### Variáveis de ambiente
+
+| Variável | Nós | Gateway |
+|---|---|---|
+| `NODE_ID` | `node-1`, `node-2` ou `node-3` | — |
+| `PORT` | `3000` | — |
+| `LEADER_ID` | `node-1` em todos (o líder inicial) | — |
+| `DATA_DIR` | `/data` | — |
+| `PEERS` | `node-1=http://node-1:3000,node-2=http://node-2:3000,node-3=http://node-3:3000` | — |
+| `PROXY_PORT` | — | `8080` |
+| `INITIAL_LEADER` | — | `node-1` |
+| `NODES` | — | `node-1=http://node-1:3000,...` (nomes dos serviços como endereço) |
+
+Dentro do Compose os nós se encontram pelos nomes dos serviços (`http://node-1:3000`), e não por `localhost`. O serviço `proxy` declara `depends_on` dos três nós, o que garante apenas a ordem de criação — o Compose não espera que os processos estejam prontos, e é por isso que o gateway refaz a descoberta sempre que encontra o cluster inconsistente.
+
+#### Comandos
+
+```bash
+# Sobe o cluster completo (constrói a imagem se necessário)
+docker compose up --build -d
+
+# Acesse o painel em http://localhost:8080
+
+# Estado dos contêineres
+docker compose ps
+
+# Registros de um nó
+docker compose logs -f node-1
+
+# Executa os testes dentro do contêiner
+docker compose exec -T node-1 npm test
+
+# Simula a falha do líder
+docker compose stop node-1
+
+# Reinicia o nó, que retorna como réplica
+docker compose start node-1
+
+# Reinicia todos os contêineres (mantém os volumes)
+docker compose restart
+
+# Para e remove contêineres e volumes
+docker compose down -v
+```
+
+#### Validação manual do failover
+
+| Etapa | Ação | Resultado esperado |
+|---|---|---|
+| 1 | Subir o cluster e aguardar os três nós | `node-1` líder, `node-2` e `node-3` réplicas |
+| 2 | `POST /session` pelo gateway | `201`, `X-Served-By: node-1`, `X-Attempts: 1` |
+| 3 | `POST /cart/add` com o `Session-ID` | `200`, `version: 2`, item no carrinho |
+| 4 | `docker compose stop node-1` e aguardar ~5 s | Réplicas detectam 3 falhas de *heartbeat* e elegem o novo líder |
+| 5 | `GET /cart` com o mesmo `Session-ID` | `200`, `X-Served-By: node-3`, `X-Attempts: 2`, item e versão preservados |
+| 6 | `docker compose start node-1` | Retorna como réplica e sincroniza o estado |
+| 7 | `docker compose ps` | Quatro contêineres em execução |
+
+Saída observada no `node-3` durante a etapa 4:
+
+```text
+[Heartbeat] node-3: falha ao consultar node-1 (1/3)
+[Heartbeat] node-3: falha ao consultar node-1 (2/3)
+[Heartbeat] node-3: falha ao consultar node-1 (3/3)
+[Failover] node-3: líder node-1 considerado indisponível!
+[Election] node-3: iniciando eleição
+[Election] node-3: nós disponíveis: node-3
+[Election] node-3: vencedor da eleição: node-3
+[Failover] node-3: assumi a liderança do cluster! (mandato 1)
+```
+
+E a resposta da etapa 5:
+
+```http
+HTTP/1.1 200 OK
+X-Served-By: node-3
+X-Attempts: 2
+Content-Type: application/json; charset=utf-8
+
+{"session_id":"sess-e864fd5b629e7c22","version":2,"leader_id":"node-1","last_request_id":"req-0001","expires_at":"2026-12-18T15:09:02.660Z","data":{"items":[{"product_id":"notebook-gamer","quantity":1}]},"node_id":"node-3","_proxy":{"served_by":"node-3","attempts":2}}
+```
+
+O `leader_id` continua `node-1` porque é o campo da sessão (quem aplicou a última alteração); quem atende a leitura é o `node_id: node-3`.
+
+### Limitações
+
+- O gateway não balanceia carga: como todas as leituras e escritas passam pelo líder, ele sempre encaminha para o mesmo nó, e a capacidade de processamento continua limitada por esse nó.
+- Não há cache de descoberta entre requisições: cada chamada que encontra um líder desatualizado paga uma tentativa extra e a espera correspondente; no pior caso, as 6 tentativas somam alguns segundos antes do `502`.
+- Não há autenticação: qualquer cliente com acesso à 8080 pode criar sessões e alterar sessões alheias, desde que conheça o identificador.
+- O gateway serve estaticamente todo o diretório da aplicação, e não apenas o `index.html` — aceitável na demonstração, não em produção.
+- O ambiente roda em um único hospedeiro: relógios sincronizados e rede de baixa latência, o que favorece o TTL absoluto e o detector de falhas com tempos curtos. A falha simulada é a parada limpa do processo, sem partição de rede nem corrupção de disco, e não há política de reinício automático nem `healthcheck` no Compose.
+
 
 ## Estado atual do projeto
 
@@ -716,49 +1020,3 @@ _Em desenvolvimento._
 - Não há rota para remover itens ou encerrar uma sessão.
 - A idempotência cobre os últimos 50 `Request-ID` de cada sessão e não vale para `POST /session`.
 - Não há autenticação além do `Session-ID`.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-## Como Executar com Docker
-
-```bash
-# Suba o cluster completo (3 nós + proxy reverso e painel web)
-docker compose up --build -d
-
-# Acesse o painel em http://localhost:8080
-
-# Verificar status dos containers
-docker compose ps
-
-# Parar e remover os containers
-docker compose down -v
-
-# Reiniciar os containers
-docker compose restart
-```
